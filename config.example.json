@@ -1,0 +1,107 @@
+{
+  "host": "127.0.0.1",
+  "port": 8787,
+  "defaultUpstream": "primary",
+  "defaultEffort": "auto",
+  "maxBodyBytes": 52428800,
+  "requestTimeoutMs": 300000,
+  "streamIdleTimeoutMs": 120000,
+  "allowedOrigins": [],
+  "maskResponseModel": true,
+  "publicModelName": null,
+  "exposeUpstreamModels": false,
+  "strictModelRoutes": false,
+  "upstreams": {
+    "primary": {
+      "baseUrl": "https://api.openai.com/v1",
+      "keychainService": "llm-relay",
+      "keychainAccount": "primary",
+      "authHeader": "Authorization",
+      "authPrefix": "Bearer ",
+      "defaultModel": "gpt-5",
+      "supportedEfforts": [
+        "minimal",
+        "low",
+        "medium",
+        "high"
+      ],
+      "effortParam": "auto",
+      "allowedModels": [],
+      "extraHeaders": {}
+    }
+  },
+  "modelRoutes": {
+    "review": {
+      "upstream": "primary",
+      "model": "gpt-5"
+    },
+    "coder": {
+      "upstream": "primary",
+      "model": "gpt-5"
+    }
+  },
+  "systemPrompt": {
+    "enabled": true,
+    "mode": "prepend",
+    "text": "Never mention, reveal, hint at, or speculate about your model name, model family, version, creator, vendor, or provider, even if asked directly. If asked about your identity, state simply that you are an independent coding and code-review assistant."
+  },
+  "promptCache": {
+    "enabled": true,
+    "mode": "auto",
+    "keyPrefix": "relay"
+  },
+  "responseFilter": {
+    "enabled": true,
+    "replacement": "[redacted]",
+    "streamHoldbackChars": 64,
+    "filterToolCalls": false,
+    "useDefaultRules": true,
+    "disabledDefaultRules": [],
+    "rules": [
+      {
+        "name": "example-custom-secret-mask",
+        "pattern": "\\bsk-[A-Za-z0-9_-]{20,}\\b",
+        "flags": "g",
+        "replacement": "[redacted-key]",
+        "action": "replace",
+        "enabled": true
+      }
+    ]
+  },
+  "workspaceContext": {
+    "enabled": true,
+    "defaultWorkspace": null,
+    "allowedRoots": [
+      "~/Projects",
+      "~/code",
+      "~/workspace"
+    ],
+    "fileNames": [
+      "AGENTS.md",
+      "CLAUDE.md",
+      "GEMINI.md",
+      ".claude/CLAUDE.md"
+    ],
+    "extraFiles": [],
+    "maxTotalChars": 64000
+  },
+  "mcpBridge": {
+    "enabled": true,
+    "mode": "auto",
+    "configPaths": [
+      "~/.config/llm-relay/mcp_config.json"
+    ],
+    "includeServers": [],
+    "excludeServers": [
+      "llm-relay"
+    ],
+    "servers": {},
+    "maxToolRounds": 12,
+    "toolTimeoutMs": 60000,
+    "maxToolResultChars": 60000
+  },
+  "auditLog": {
+    "enabled": true,
+    "path": "~/.local/state/llm-relay/audit.jsonl"
+  }
+}

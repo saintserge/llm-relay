@@ -1,0 +1,41 @@
+{
+  "name": "llm-relay",
+  "version": "1.0.0",
+  "license": "MIT",
+  "description": "Zero-dependency local OpenAI-compatible LLM relay daemon for macOS with Keychain secret isolation, vision support, prompt caching, reasoning effort control, regex response filtering, automatic AGENTS.md/CLAUDE.md loading, and MCP server/bridge.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "llm",
+    "openai",
+    "proxy",
+    "relay",
+    "mcp",
+    "model-context-protocol",
+    "macos",
+    "keychain",
+    "ai-agents",
+    "code-review"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/saintserge/llm-relay.git"
+  },
+  "homepage": "https://github.com/saintserge/llm-relay#readme",
+  "bugs": {
+    "url": "https://github.com/saintserge/llm-relay/issues"
+  },
+  "bin": {
+    "llm-relay": "./bin/llm-relay.mjs",
+    "llm-relay-daemon": "./bin/llm-relay-daemon.mjs",
+    "llm-relay-ask": "./bin/llm-relay-ask.mjs",
+    "llm-relay-mcp": "./bin/llm-relay-mcp.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/llm-relay-daemon.mjs",
+    "mcp": "node ./bin/llm-relay-mcp.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}
