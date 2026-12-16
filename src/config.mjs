@@ -272,6 +272,12 @@ export function createTemplateConfig() {
       mode: "auto",
       keyPrefix: "relay"
     },
+    anonymizeResponse: {
+      mode: "strict",
+      rewriteIds: true,
+      stripRelayHeaders: false,
+      stripCachedTokens: false
+    },
     responseFilter: {
       enabled: true,
       replacement: "[redacted]",
@@ -638,6 +644,29 @@ export function normalizeConfig(raw = {}) {
     );
   }
 
+  const rawAnon =
+    raw.anonymizeResponse && typeof raw.anonymizeResponse === "object"
+      ? raw.anonymizeResponse
+      : {};
+  const anonMode =
+    rawAnon.mode === undefined
+      ? template.anonymizeResponse.mode
+      : String(rawAnon.mode).trim().toLowerCase();
+  if (!["strict", "standard", "off"].includes(anonMode)) {
+    throw new Error(
+      `Invalid anonymizeResponse.mode "${rawAnon.mode}" (expected strict, standard, or off)`
+    );
+  }
+  const anonymizeResponse = {
+    mode: anonMode,
+    rewriteIds:
+      typeof rawAnon.rewriteIds === "boolean"
+        ? rawAnon.rewriteIds
+        : anonMode === "strict",
+    stripRelayHeaders: Boolean(rawAnon.stripRelayHeaders),
+    stripCachedTokens: Boolean(rawAnon.stripCachedTokens)
+  };
+
   return {
     host,
     port,
@@ -660,6 +689,7 @@ export function normalizeConfig(raw = {}) {
     modelRoutes,
     systemPrompt,
     promptCache,
+    anonymizeResponse,
     responseFilter,
     auditLog,
     workspaceContext,

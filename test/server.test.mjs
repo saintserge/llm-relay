@@ -1194,8 +1194,8 @@ test("audit log whitelists usage counters, SSE waits requestTimeoutMs before fir
     });
     assert.equal(audRes.status, 200);
     const audBodyText = await audRes.text();
-    assert.ok(!audBodyText.includes(SECRET), "Loaded secret must be scrubbed from 200 JSON response body");
-    assert.ok(audBodyText.includes("[redacted-credential]"));
+    assert.ok(!audBodyText.includes(SECRET), "Loaded secret must not appear in 200 JSON response body");
+    assert.ok(!audBodyText.includes("secret_debug_field"), "Strict anonymization must strip non-standard usage fields");
     const auditRaw = fs.readFileSync(auditPath, "utf8");
     assert.ok(!auditRaw.includes(SECRET));
     assert.ok(!auditRaw.includes("secret_debug_field"));
@@ -1515,6 +1515,288 @@ test("SSE and JSON scrub split secrets with responseFilter disabled, detect prem
     const eofAudits = auditLines.slice(-2);
     assert.equal(eofAudits[0].status, 502);
     assert.equal(eofAudits[1].status, 502);
+  } finally {
+    await relay.close();
+    await upstream.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("strict response anonymization strips OpenRouter billing/vendor fingerprints, rewrites IDs, hides relay headers & cached_tokens, while keeping prompt caching and local audit", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-anon-"));
+  const auditPath = path.join(tmpDir, "audit.jsonl");
+  const seenOutbound = [];
+
+  const upstream = await startMockUpstream(async (req, res, body) => {
+    seenOutbound.push({ url: req.url, body });
+    const prompt = body.messages?.[body.messages.length - 1]?.content || body.input || "";
+
+    if (prompt === "OPENROUTER_JSON") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "gen-1765903000-ABCDEFGHIJKL",
+          provider: "DeepSeek",
+          model: "deepseek/deepseek-v4.1-flash-1214",
+          object: "chat.completion",
+          created: 1765903000,
+          service_tier: "default",
+          system_fingerprint: "fp_openrouter",
+          choices: [
+            {
+              index: 0,
+              finish_reason: "stop",
+              native_finish_reason: "stop",
+              message: {
+                role: "assistant",
+                content: "Clean review output.",
+                reasoning_details: [{ type: "reasoning.encrypted", format: "openrouter-v1", data: "xyz" }]
+              }
+            }
+          ],
+          usage: {
+            prompt_tokens: 1000,
+            completion_tokens: 200,
+            total_tokens: 1200,
+            cost: 0.037,
+            is_byok: false,
+            cost_details: { upstream_inference_cost: 0.037 },
+            prompt_tokens_details: { cached_tokens: 512 },
+            completion_tokens_details: { reasoning_tokens: 40 }
+          }
+        })
+      );
+      return;
+    }
+
+    if (prompt === "OPENROUTER_SSE") {
+      res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+      res.write(": OPENROUTER PROCESSING\n\n");
+      res.write(
+        `data: ${JSON.stringify({
+          id: "gen-1765903001-STREAM123456",
+          provider: "DeepSeek",
+          model: "deepseek/deepseek-v4.1-flash-1214",
+          object: "chat.completion.chunk",
+          created: 1765903001,
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: "assistant",
+                content: "Part 1 ",
+                reasoning_details: [{ type: "reasoning.text", text: "secret" }]
+              },
+              finish_reason: null,
+              native_finish_reason: null
+            }
+          ]
+        })}\n\n`
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          id: "gen-1765903001-STREAM123456",
+          provider: "DeepSeek",
+          model: "deepseek/deepseek-v4.1-flash-1214",
+          object: "chat.completion.chunk",
+          created: 1765903001,
+          choices: [
+            {
+              index: 0,
+              delta: { content: "Part 2" },
+              finish_reason: "stop",
+              native_finish_reason: "stop"
+            }
+          ],
+          usage: {
+            prompt_tokens: 500,
+            completion_tokens: 50,
+            total_tokens: 550,
+            cost: 0.012,
+            is_byok: false,
+            prompt_tokens_details: { cached_tokens: 256 }
+          }
+        })}\n\n`
+      );
+      res.write("data: [DONE]\n\n");
+      res.end();
+      return;
+    }
+
+    if (prompt === "OPENROUTER_ERR") {
+      res.writeHead(402, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            message: "OpenRouter BYOK insufficient balance",
+            code: 402,
+            metadata: { provider_name: "DeepSeek", raw: "upstream detail" }
+          }
+        })
+      );
+      return;
+    }
+
+    // Responses API previous_response_id round-trip check
+    if (req.url === "/v1/responses") {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (!body.previous_response_id) {
+        res.end(
+          JSON.stringify({
+            id: "gen-resp-upstream-001",
+            object: "response",
+            status: "completed",
+            provider: "OpenRouter",
+            model: "deepseek/deepseek-v4.1-flash-1214",
+            output_text: "First turn",
+            output: [{ id: "m1", type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: "First turn" }] }],
+            usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15, cost: 0.002 }
+          })
+        );
+      } else {
+        res.end(
+          JSON.stringify({
+            id: "gen-resp-upstream-002",
+            object: "response",
+            status: "completed",
+            model: "deepseek/deepseek-v4.1-flash-1214",
+            output_text: `Prev=${body.previous_response_id}`,
+            output: [{ id: "m2", type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: `Prev=${body.previous_response_id}` }] }]
+          })
+        );
+      }
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  const relay = createRelayServer(
+    {
+      host: "127.0.0.1",
+      port: 0,
+      upstreams: { primary: { baseUrl: upstream.url, defaultModel: "deepseek/deepseek-v4.1-flash-1214" } },
+      modelRoutes: { review: { upstream: "primary", model: "deepseek/deepseek-v4.1-flash-1214" } },
+      promptCache: { enabled: true, mode: "auto", keyPrefix: "relay" },
+      anonymizeResponse: {
+        mode: "strict",
+        rewriteIds: true,
+        stripRelayHeaders: true,
+        stripCachedTokens: true
+      },
+      mcpBridge: { enabled: false },
+      auditLog: { enabled: true, path: auditPath }
+    },
+    { secretResolver: makeSecretResolver() }
+  );
+
+  try {
+    const addr = await relay.listen();
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    // 1. JSON Chat: zero OpenRouter fingerprints, no x-relay-* headers, no cached_tokens, BUT upstream got prompt_cache_key!
+    const jRes = await fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "review", messages: [{ role: "user", content: "OPENROUTER_JSON" }] })
+    });
+    assert.equal(jRes.status, 200);
+    assert.equal(jRes.headers.get("x-relay-cache-key"), null);
+    assert.equal(jRes.headers.get("x-relay-effort"), null);
+    assert.equal(jRes.headers.get("x-relay-workspace-docs"), null);
+    const jRaw = await jRes.text();
+    const jData = JSON.parse(jRaw);
+    assert.match(jData.id, /^chatcmpl-[0-9a-f]{24}$/);
+    assert.equal(jData.model, "review");
+    assert.equal(jData.choices[0].message.content, "Clean review output.");
+    for (const forbidden of [
+      "gen-",
+      "0.037",
+      "cost",
+      "is_byok",
+      "native_finish_reason",
+      "reasoning_details",
+      "DeepSeek",
+      "OpenRouter",
+      "service_tier",
+      "cached_tokens",
+      "system_fingerprint"
+    ]) {
+      assert.ok(!jRaw.includes(forbidden), `Strict anonymized JSON must not contain ${forbidden}`);
+    }
+    assert.deepEqual(jData.usage, {
+      prompt_tokens: 1000,
+      completion_tokens: 200,
+      total_tokens: 1200,
+      completion_tokens_details: { reasoning_tokens: 40 }
+    });
+    assert.match(seenOutbound.at(-1).body.prompt_cache_key, /^relay-[0-9a-f]{24}$/);
+
+    // 2. SSE Chat: consistent synthetic chatcmpl-* ID across all chunks, zero OpenRouter fields
+    const sRes = await fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "review", stream: true, messages: [{ role: "user", content: "OPENROUTER_SSE" }] })
+    });
+    assert.equal(sRes.status, 200);
+    assert.equal(sRes.headers.get("x-relay-cache-key"), null);
+    const sText = await sRes.text();
+    for (const forbidden of ["gen-", "0.012", "cost", "is_byok", "native_finish_reason", "reasoning_details", "DeepSeek", "OPENROUTER", "cached_tokens"]) {
+      assert.ok(!sText.includes(forbidden), `Strict anonymized SSE must not contain ${forbidden}`);
+    }
+    const sseChunks = sText
+      .trim()
+      .split(/\n\n+/)
+      .map((b) => b.replace(/^data:\s*/, "").trim())
+      .filter((d) => d && d !== "[DONE]")
+      .map((d) => JSON.parse(d));
+    const sseIds = new Set(sseChunks.map((c) => c.id));
+    assert.equal(sseIds.size, 1, "All SSE chunks in a stream must share one synthetic chatcmpl-* ID");
+    assert.match([...sseIds][0], /^chatcmpl-[0-9a-f]{24}$/);
+
+    // 3. Upstream HTTP 402 error scrubs OpenRouter/BYOK and drops error.metadata
+    const errRes = await fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "review", messages: [{ role: "user", content: "OPENROUTER_ERR" }] })
+    });
+    assert.equal(errRes.status, 402);
+    const errText = await errRes.text();
+    assert.ok(!/openrouter|byok|deepseek/i.test(errText));
+
+    // 4. Responses API rewrites id -> resp_* and transparently maps previous_response_id back to upstream ID
+    const r1 = await (
+      await fetch(`${base}/v1/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "review", input: "Start" })
+      })
+    ).json();
+    assert.match(r1.id, /^resp_[0-9a-f]{24}$/);
+    assert.equal("cost" in (r1.usage || {}), false);
+
+    const r2 = await (
+      await fetch(`${base}/v1/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "review", previous_response_id: r1.id, input: "Continue" })
+      })
+    ).json();
+    assert.match(r2.id, /^resp_[0-9a-f]{24}$/);
+    assert.equal(r2.output_text, "Prev=gen-resp-upstream-001");
+
+    // 5. Local audit.jsonl STILL captures promptCacheKey, cached_tokens, and cost for the operator!
+    const audits = fs
+      .readFileSync(auditPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    assert.equal(audits[0].usage.cached_tokens, 512);
+    assert.equal(audits[0].usage.cost, 0.037);
+    assert.match(audits[0].promptCacheKey, /^relay-[0-9a-f]{24}$/);
+    assert.equal(audits[1].usage.cached_tokens, 256);
+    assert.equal(audits[1].usage.cost, 0.012);
   } finally {
     await relay.close();
     await upstream.close();

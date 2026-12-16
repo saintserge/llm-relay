@@ -1771,7 +1771,7 @@ test("MCP loops reject blank/missing args, ignore truncated/incomplete/failed ro
       })
     ).text();
     assert.ok(emptySse.includes("Final CG_OK(pre)"));
-    assert.ok(emptySse.includes("chat-r2"));
+    assert.ok(emptySse.includes("chatcmpl-"));
 
     // 5. Responses SSE preamble message + bridged tool call: single response.created, closed item 0, output_index 1 for round 2
     const rPreSse = await (
@@ -1793,7 +1793,7 @@ test("MCP loops reject blank/missing args, ignore truncated/incomplete/failed ro
     const doneMsgs = rEvents.filter((e) => e.type === "response.output_item.done");
     assert.deepEqual(doneMsgs.map((e) => e.output_index), [0, 1]);
     const finalCompleted = rEvents.find((e) => e.type === "response.completed");
-    assert.equal(finalCompleted.response.id, "r_pre_2");
+    assert.match(finalCompleted.response.id, /^resp_[0-9a-f]{24}$/);
     assert.equal(finalCompleted.response.output.length, 2);
     const rSeqs = rEvents.map((e) => e.sequence_number);
     assert.deepEqual(rSeqs, rSeqs.map((_, i) => i));
@@ -2588,7 +2588,7 @@ test("Round 3 MCP bridge hardening: credential block, strict status gating, Resp
       .map((l) => JSON.parse(l.slice(5).trim()));
     assert.equal(termEvents.filter((e) => e.type === "response.completed").length, 1, "Must emit exactly one response.completed");
     const completedEv = termEvents.find((e) => e.type === "response.completed");
-    assert.equal(completedEv.response.id, "r_tr_2");
+    assert.match(completedEv.response.id, /^resp_[0-9a-f]{24}$/);
     assert.equal(completedEv.response.output.length, 3, "Must preserve reasoning, trailing non-tool message, and round-2 message");
     assert.equal(completedEv.response.output[0].summary[0].text, "foo!", "Non-idempotent filter must run once (not foo!!)");
     assert.equal(completedEv.response.output[1].content[0].text, "After foo!", "Non-idempotent filter must run once (not foo!!)");
@@ -2612,7 +2612,7 @@ test("Round 3 MCP bridge hardening: credential block, strict status gating, Resp
       })
     ).json();
     assert.equal(mcpCallCount, 1);
-    assert.equal(mixRes.id, "r_mix_1");
+    assert.match(mixRes.id, /^resp_[0-9a-f]{24}$/);
     assert.ok(mixRes.output.some((i) => i.type === "custom_tool_call" && i.call_id === "fc_mix_c"));
     assert.ok(!mixRes.output.some((i) => i.call_id === "fc_mix_b"), "Bridged call must be stripped from mixed Responses output");
 
@@ -2622,7 +2622,7 @@ test("Round 3 MCP bridge hardening: credential block, strict status gating, Resp
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           model: "coder",
-          previous_response_id: "r_mix_1",
+          previous_response_id: mixRes.id,
           input: [{ type: "function_call_output", call_id: "fc_mix_c", output: "PATCH_APPLIED" }]
         })
       })

@@ -5,7 +5,11 @@ import {
   filterResponsesPayload,
   sanitizeErrorEnvelopes
 } from "./filter.mjs";
-import { maskModelMetadata } from "./prompt.mjs";
+import {
+  anonymizeChatPayload,
+  anonymizeResponsesPayload,
+  maskModelMetadata
+} from "./prompt.mjs";
 import { scrubObjectExactSecrets, valueContainsLoadedSecret } from "./secrets.mjs";
 import { parseSseBlock, serializeSseEvent } from "./sse.mjs";
 
@@ -925,7 +929,15 @@ export async function runChatMcpStreaming({
           payload = stripBridgedCallsFromChatPayload(payload, choice, assistantMsg, effectiveToolMap);
         }
 
-        maskModelMetadata(payload, publicModel, maskResponseModel);
+        if (payload?.usage && typeof payload.usage === "object") {
+          sseRelay.lastUsage = payload.usage;
+        }
+        payload = anonymizeChatPayload(payload, {
+          publicModel,
+          maskResponseModel,
+          anonymizeConfig: sseRelay.anonymizeConfig,
+          syntheticId: sseRelay.syntheticId
+        });
         sanitizeErrorEnvelopes(payload, {
           scrubFn: sanitizeError,
           compiledFilter,
@@ -939,7 +951,7 @@ export async function runChatMcpStreaming({
         );
         ensureSseHeaders();
         writeSyntheticChatSse(res, filtered.payload, publicModel, maskResponseModel, true, {
-          reuseId: session.chatId,
+          reuseId: sseRelay.syntheticId || session.chatId,
           skipRole: session.chatRoleSent
         });
         return {
@@ -1235,8 +1247,16 @@ export async function runChatMcpStreaming({
           ],
           ...(roundUsage ? { usage: roundUsage } : {})
         };
-        maskModelMetadata(syntheticPayload, publicModel, maskResponseModel);
-        const filtered = filterChatCompletionPayload(syntheticPayload, compiledFilter);
+        if (roundUsage && typeof roundUsage === "object") {
+          sseRelay.lastUsage = roundUsage;
+        }
+        const anonymizedSynthetic = anonymizeChatPayload(syntheticPayload, {
+          publicModel,
+          maskResponseModel,
+          anonymizeConfig: sseRelay.anonymizeConfig,
+          syntheticId: sseRelay.syntheticId
+        });
+        const filtered = filterChatCompletionPayload(anonymizedSynthetic, compiledFilter);
         for (const r of filtered.matchedRules) sseRelay.matchedRules.add(r);
         scrubObjectExactSecrets(
           filtered.payload,
@@ -1244,7 +1264,7 @@ export async function runChatMcpStreaming({
         );
         ensureSseHeaders();
         writeSyntheticChatSse(res, filtered.payload, publicModel, maskResponseModel, true, {
-          reuseId: session.chatId,
+          reuseId: sseRelay.syntheticId || session.chatId,
           skipRole: session.chatRoleSent
         });
         return {
@@ -1566,7 +1586,15 @@ export async function runResponsesMcpStreaming({
           }
         }
 
-        maskModelMetadata(payload, publicModel, maskResponseModel);
+        if (payload?.usage && typeof payload.usage === "object") {
+          sseRelay.lastUsage = payload.usage;
+        }
+        payload = anonymizeResponsesPayload(payload, {
+          publicModel,
+          maskResponseModel,
+          anonymizeConfig: sseRelay.anonymizeConfig,
+          mapResponseId: sseRelay.mapResponseId
+        });
         sanitizeErrorEnvelopes(payload, {
           scrubFn: sanitizeError,
           compiledFilter,
@@ -2000,13 +2028,21 @@ export async function runResponsesMcpStreaming({
         if (onMixedContinuation && resolved?.id) {
           onMixedContinuation(resolved.id, bridgedOutputs);
         }
-        maskModelMetadata(resolved, publicModel, maskResponseModel);
-        sanitizeErrorEnvelopes(resolved, {
+        if (resolved?.usage && typeof resolved.usage === "object") {
+          sseRelay.lastUsage = resolved.usage;
+        }
+        const anonymizedResolved = anonymizeResponsesPayload(resolved, {
+          publicModel,
+          maskResponseModel,
+          anonymizeConfig: sseRelay.anonymizeConfig,
+          mapResponseId: sseRelay.mapResponseId
+        });
+        sanitizeErrorEnvelopes(anonymizedResolved, {
           scrubFn: sanitizeError,
           compiledFilter,
           matchedSet: sseRelay.matchedRules
         });
-        const filtered = filterResponsesPayload(resolved, compiledFilter);
+        const filtered = filterResponsesPayload(anonymizedResolved, compiledFilter);
         for (const r of filtered.matchedRules) sseRelay.matchedRules.add(r);
         const loadedSecrets = typeof getLoadedSecrets === "function" ? getLoadedSecrets() : [];
         scrubObjectExactSecrets(filtered.payload, loadedSecrets);

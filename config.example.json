@@ -50,6 +50,12 @@
     "mode": "auto",
     "keyPrefix": "relay"
   },
+  "anonymizeResponse": {
+    "mode": "strict",
+    "rewriteIds": true,
+    "stripRelayHeaders": false,
+    "stripCachedTokens": false
+  },
   "responseFilter": {
     "enabled": true,
     "replacement": "[redacted]",

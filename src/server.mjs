@@ -20,12 +20,15 @@ import {
 } from "./filter.mjs";
 import { McpBridgeManager } from "./mcp-client.mjs";
 import {
+  anonymizeChatPayload,
+  anonymizeResponsesPayload,
   applyEffortToPayload,
   applyPromptCacheKeyToPayload,
+  generateSyntheticId,
   injectChatSystemPrompt,
   injectResponsesSystemPrompt,
-  maskModelMetadata,
   resolvePromptCacheKey,
+  sanitizePublicErrorMessage,
   summarizeMediaStats
 } from "./prompt.mjs";
 import {
@@ -254,6 +257,9 @@ function sanitizeAuditUsage(usage) {
     Number.isFinite(usage.input_tokens_details.cached_tokens)
   ) {
     out.cached_tokens = usage.input_tokens_details.cached_tokens;
+  }
+  if (typeof usage.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0) {
+    out.cost = usage.cost;
   }
   return Object.keys(out).length > 0 ? out : null;
 }
@@ -509,6 +515,37 @@ export function createRelayServer(initialConfig, options = {}) {
     if (!saved) return null;
     mixedBridgedOutputs.delete(previousResponseId);
     return saved;
+  }
+
+  // Bounded bidirectional map so anonymized Responses IDs (resp_...) seamlessly translate
+  // back to the real upstream response.id on previous_response_id follow-ups.
+  const MAX_RESPONSE_ID_MAPPINGS = 512;
+  const publicToUpstreamResponseId = new Map();
+  const upstreamToPublicResponseId = new Map();
+
+  function mapUpstreamResponseId(upstreamId) {
+    if (typeof upstreamId !== "string" || !upstreamId) return upstreamId;
+    const existing = upstreamToPublicResponseId.get(upstreamId);
+    if (existing) {
+      publicToUpstreamResponseId.delete(existing);
+      publicToUpstreamResponseId.set(existing, upstreamId);
+      return existing;
+    }
+    const pubId = generateSyntheticId("responses");
+    upstreamToPublicResponseId.set(upstreamId, pubId);
+    publicToUpstreamResponseId.set(pubId, upstreamId);
+    while (publicToUpstreamResponseId.size > MAX_RESPONSE_ID_MAPPINGS) {
+      const oldestPub = publicToUpstreamResponseId.keys().next().value;
+      const oldestUp = publicToUpstreamResponseId.get(oldestPub);
+      publicToUpstreamResponseId.delete(oldestPub);
+      if (oldestUp) upstreamToPublicResponseId.delete(oldestUp);
+    }
+    return pubId;
+  }
+
+  function resolveUpstreamResponseId(publicOrUpstreamId) {
+    if (typeof publicOrUpstreamId !== "string" || !publicOrUpstreamId) return publicOrUpstreamId;
+    return publicToUpstreamResponseId.get(publicOrUpstreamId) || publicOrUpstreamId;
   }
   const mcpManager =
     options.mcpManager ||
@@ -818,10 +855,16 @@ export function createRelayServer(initialConfig, options = {}) {
       model: route.upstreamModel
     };
 
-    // If continuing a Responses chain after a mixed caller+bridged turn, prepend the
-    // saved bridged function_call_outputs so upstream never sees an orphaned call_id.
+    // If continuing a Responses chain, translate anonymized previous_response_id back to the
+    // real upstream ID and prepend any saved bridged function_call_outputs from a mixed turn.
     if (kind === "responses" && typeof outboundBody.previous_response_id === "string") {
-      const savedOutputs = consumeMixedContinuation(outboundBody.previous_response_id);
+      const rawPrevId = outboundBody.previous_response_id;
+      const upstreamPrevId = resolveUpstreamResponseId(rawPrevId);
+      if (upstreamPrevId !== rawPrevId) {
+        outboundBody = { ...outboundBody, previous_response_id: upstreamPrevId };
+      }
+      const savedOutputs =
+        consumeMixedContinuation(upstreamPrevId) || consumeMixedContinuation(rawPrevId);
       if (savedOutputs && savedOutputs.length > 0) {
         const existingInput = Array.isArray(outboundBody.input)
           ? outboundBody.input
@@ -875,14 +918,23 @@ export function createRelayServer(initialConfig, options = {}) {
     };
     res.on("close", onClientClose);
 
+    const stripRelayHeaders = Boolean(config.anonymizeResponse?.stripRelayHeaders);
+    const buildRelayHeaders = (extra = {}) =>
+      stripRelayHeaders
+        ? {}
+        : {
+            "x-relay-workspace-docs": String(workspaceDocs.files.length),
+            ...(resolvedEffort.effort ? { "x-relay-effort": resolvedEffort.effort } : {}),
+            ...(resolvedPromptCache.key ? { "x-relay-cache-key": resolvedPromptCache.key } : {}),
+            ...extra
+          };
+
     const sseResponseHeaders = {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive",
       "x-accel-buffering": "no",
-      "x-relay-workspace-docs": String(workspaceDocs.files.length),
-      ...(resolvedEffort.effort ? { "x-relay-effort": resolvedEffort.effort } : {}),
-      ...(resolvedPromptCache.key ? { "x-relay-cache-key": resolvedPromptCache.key } : {})
+      ...buildRelayHeaders()
     };
 
     const handleUpstreamError = async (upstreamRes) => {
@@ -939,6 +991,9 @@ export function createRelayServer(initialConfig, options = {}) {
         // Keep generic summary for non-JSON error bodies to avoid leaking upstream internals.
       }
       safeMessage = scrub(safeMessage);
+      if (config.anonymizeResponse?.mode !== "off") {
+        safeMessage = sanitizePublicErrorMessage(safeMessage);
+      }
       const filteredMsg = filterErrorMessage(safeMessage, compiledFilter);
       if (filteredMsg !== null) {
         safeMessage = scrub(filteredMsg);
@@ -978,14 +1033,17 @@ export function createRelayServer(initialConfig, options = {}) {
                   publicModel: route.publicModel,
                   maskResponseModel: config.maskResponseModel,
                   sanitizeText: scrub,
-                  loadedSecrets: getLoadedSecrets()
+                  loadedSecrets: getLoadedSecrets(),
+                  anonymizeConfig: config.anonymizeResponse
                 })
               : new ResponsesSseRelay({
                   compiledFilter,
                   publicModel: route.publicModel,
                   maskResponseModel: config.maskResponseModel,
                   sanitizeText: scrub,
-                  loadedSecrets: getLoadedSecrets()
+                  loadedSecrets: getLoadedSecrets(),
+                  anonymizeConfig: config.anonymizeResponse,
+                  mapResponseId: mapUpstreamResponseId
                 });
 
           let roundSwitchedToIdle = false;
@@ -1147,6 +1205,7 @@ export function createRelayServer(initialConfig, options = {}) {
                   : 200,
               matchedFilterRules: streamLoopRes.matchedRules,
               blockedBy: streamLoopRes.blockedBy,
+              usage: sseRelay.lastUsage ?? null,
               ...(streamLoopRes.streamError ? { error: streamLoopRes.streamError.message } : {}),
               durationMs: Date.now() - startedAt
             },
@@ -1248,7 +1307,23 @@ export function createRelayServer(initialConfig, options = {}) {
         }
 
         let payload = loopResult.payload;
-        maskModelMetadata(payload, route.publicModel, config.maskResponseModel);
+        const rawUsage = payload?.usage ?? null;
+        payload =
+          kind === "chat"
+            ? anonymizeChatPayload(payload, {
+                publicModel: route.publicModel,
+                maskResponseModel: config.maskResponseModel,
+                anonymizeConfig: config.anonymizeResponse,
+                syntheticId: config.anonymizeResponse?.rewriteIds
+                  ? generateSyntheticId("chat")
+                  : null
+              })
+            : anonymizeResponsesPayload(payload, {
+                publicModel: route.publicModel,
+                maskResponseModel: config.maskResponseModel,
+                anonymizeConfig: config.anonymizeResponse,
+                mapResponseId: mapUpstreamResponseId
+              });
 
         const matchedSet = new Set();
         try {
@@ -1311,18 +1386,18 @@ export function createRelayServer(initialConfig, options = {}) {
             toolRounds: loopResult.rounds,
             status: 200,
             matchedFilterRules: [...matchedSet],
-            usage: payload?.usage ?? null,
+            usage: rawUsage,
             durationMs: Date.now() - startedAt
           },
           [apiKey]
         );
 
-        sendJson(res, 200, payload, {
-          "x-relay-workspace-docs": String(workspaceDocs.files.length),
-          "x-relay-mcp-tools-used": String(loopResult.toolsUsed.length),
-          ...(resolvedEffort.effort ? { "x-relay-effort": resolvedEffort.effort } : {}),
-          ...(resolvedPromptCache.key ? { "x-relay-cache-key": resolvedPromptCache.key } : {})
-        });
+        sendJson(
+          res,
+          200,
+          payload,
+          buildRelayHeaders({ "x-relay-mcp-tools-used": String(loopResult.toolsUsed.length) })
+        );
         return;
       }
 
@@ -1383,14 +1458,17 @@ export function createRelayServer(initialConfig, options = {}) {
                 publicModel: route.publicModel,
                 maskResponseModel: config.maskResponseModel,
                 sanitizeText: scrub,
-                loadedSecrets: getLoadedSecrets()
+                loadedSecrets: getLoadedSecrets(),
+                anonymizeConfig: config.anonymizeResponse
               })
             : new ResponsesSseRelay({
                 compiledFilter,
                 publicModel: route.publicModel,
                 maskResponseModel: config.maskResponseModel,
                 sanitizeText: scrub,
-                loadedSecrets: getLoadedSecrets()
+                loadedSecrets: getLoadedSecrets(),
+                anonymizeConfig: config.anonymizeResponse,
+                mapResponseId: mapUpstreamResponseId
               });
 
         let switchedToIdle = false;
@@ -1431,6 +1509,7 @@ export function createRelayServer(initialConfig, options = {}) {
                 : 200,
             matchedFilterRules: streamResult.matchedRules,
             blockedBy: streamResult.blockedBy,
+            usage: sseRelay.lastUsage ?? null,
             ...(streamResult.streamError ? { error: streamResult.streamError.message } : {}),
             durationMs: Date.now() - startedAt
           },
@@ -1484,7 +1563,23 @@ export function createRelayServer(initialConfig, options = {}) {
         return;
       }
 
-      maskModelMetadata(payload, route.publicModel, config.maskResponseModel);
+      const rawUsage = payload?.usage ?? null;
+      payload =
+        kind === "chat"
+          ? anonymizeChatPayload(payload, {
+              publicModel: route.publicModel,
+              maskResponseModel: config.maskResponseModel,
+              anonymizeConfig: config.anonymizeResponse,
+              syntheticId: config.anonymizeResponse?.rewriteIds
+                ? generateSyntheticId("chat")
+                : null
+            })
+          : anonymizeResponsesPayload(payload, {
+              publicModel: route.publicModel,
+              maskResponseModel: config.maskResponseModel,
+              anonymizeConfig: config.anonymizeResponse,
+              mapResponseId: mapUpstreamResponseId
+            });
 
       const matchedSet = new Set();
       try {
@@ -1543,17 +1638,13 @@ export function createRelayServer(initialConfig, options = {}) {
           workspaceDocsLoaded: workspaceDocs.files.map((f) => f.label),
           status: 200,
           matchedFilterRules: [...matchedSet],
-          usage: payload?.usage ?? null,
+          usage: rawUsage,
           durationMs: Date.now() - startedAt
         },
         [apiKey]
       );
 
-      sendJson(res, 200, payload, {
-        "x-relay-workspace-docs": String(workspaceDocs.files.length),
-        ...(resolvedEffort.effort ? { "x-relay-effort": resolvedEffort.effort } : {}),
-        ...(resolvedPromptCache.key ? { "x-relay-cache-key": resolvedPromptCache.key } : {})
-      });
+      sendJson(res, 200, payload, buildRelayHeaders());
     } finally {
       timer.clear();
       res.off("close", onClientClose);
@@ -1597,6 +1688,7 @@ export function createRelayServer(initialConfig, options = {}) {
           defaultEffort: config.defaultEffort,
           promptCacheEnabled: config.promptCache.enabled,
           promptCacheMode: config.promptCache.mode,
+          anonymizeResponseMode: config.anonymizeResponse.mode,
           systemPromptEnabled: config.systemPrompt.enabled,
           responseFilterEnabled: compiledFilter.enabled,
           filterRuleCount: compiledFilter.rules.length,

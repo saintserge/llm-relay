@@ -7,7 +7,12 @@ import {
   sanitizeErrorEnvelopes,
   sanitizeValueStrings
 } from "./filter.mjs";
-import { maskModelMetadata } from "./prompt.mjs";
+import {
+  anonymizeChatChunk,
+  anonymizeResponsesEvent,
+  generateSyntheticId,
+  maskModelMetadata
+} from "./prompt.mjs";
 import { scrubObjectExactSecrets } from "./secrets.mjs";
 
 const CHAT_DELTA_FIELDS = ["content", "reasoning_content", "reasoning", "refusal"];
@@ -85,7 +90,9 @@ export class ChatCompletionsSseRelay {
     publicModel,
     maskResponseModel = true,
     sanitizeText = null,
-    loadedSecrets = []
+    loadedSecrets = [],
+    anonymizeConfig = null,
+    syntheticId = null
   }) {
     this.compiledFilter = compiledFilter;
     this.loadedSecrets = Array.isArray(loadedSecrets) ? loadedSecrets : [];
@@ -93,13 +100,28 @@ export class ChatCompletionsSseRelay {
     this.publicModel = publicModel;
     this.maskResponseModel = maskResponseModel;
     this.sanitizeText = sanitizeText;
+    this.anonymizeConfig = anonymizeConfig;
+    this.syntheticId =
+      syntheticId || (anonymizeConfig?.rewriteIds ? generateSyntheticId("chat") : null);
     this.filters = new Map();
     this.toolFilters = new Map();
     this.toolMeta = new Map();
     this.matchedRules = new Set();
     this.lastEnvelope = null;
+    this.lastUsage = null;
     this.doneEmitted = false;
     this.sawTerminal = false;
+  }
+
+  #emitChunk(eventName, chunk) {
+    const clean = anonymizeChatChunk(chunk, {
+      publicModel: this.publicModel,
+      maskResponseModel: this.maskResponseModel,
+      anonymizeConfig: this.anonymizeConfig,
+      syntheticId: this.syntheticId
+    });
+    scrubObjectExactSecrets(clean, this.loadedSecrets);
+    return serializeSseEvent(eventName, JSON.stringify(clean));
   }
 
   #getFilter(choiceIndex, field) {
@@ -201,7 +223,7 @@ export class ChatCompletionsSseRelay {
         }
       ]
     };
-    return serializeSseEvent(null, JSON.stringify(chunk));
+    return this.#emitChunk(null, chunk);
   }
 
   #flushAll() {
@@ -241,13 +263,16 @@ export class ChatCompletionsSseRelay {
     }
 
     maskModelMetadata(parsed, this.publicModel, this.maskResponseModel);
+    if (parsed.usage && typeof parsed.usage === "object") {
+      this.lastUsage = parsed.usage;
+    }
     if (parsed.error) {
       this.sawTerminal = true;
     }
 
     if (parsed.id || parsed.object) {
       this.lastEnvelope = {
-        id: parsed.id,
+        id: this.syntheticId || parsed.id,
         object: parsed.object,
         created: parsed.created,
         model: parsed.model
@@ -261,8 +286,7 @@ export class ChatCompletionsSseRelay {
         skipFilterKeys: STRUCTURAL_FILTER_SKIP_KEYS,
         matchedSet: this.matchedRules
       });
-      scrubObjectExactSecrets(parsed, this.loadedSecrets);
-      return [serializeSseEvent(event.eventName, JSON.stringify(parsed))];
+      return [this.#emitChunk(event.eventName, parsed)];
     }
 
     sanitizeErrorEnvelopes(parsed, {
@@ -391,6 +415,10 @@ export class ChatCompletionsSseRelay {
           }
         }
 
+        if (this.anonymizeConfig && this.anonymizeConfig.mode !== "off") {
+          delete delta.reasoning_details;
+          delete delta.annotations;
+        }
         for (const key of Object.keys(delta)) {
           if (CHAT_DELTA_FIELDS.includes(key)) continue;
           if (isFinishing && key === "role") {
@@ -435,12 +463,11 @@ export class ChatCompletionsSseRelay {
         ...this.#buildEnvelope(parsed),
         choices: preFinishChoices
       };
-      outputs.push(serializeSseEvent(event.eventName, JSON.stringify(preChunk)));
+      outputs.push(this.#emitChunk(event.eventName, preChunk));
     }
 
     if (emitCurrent) {
-      scrubObjectExactSecrets(parsed, this.loadedSecrets);
-      outputs.push(serializeSseEvent(event.eventName, JSON.stringify(parsed)));
+      outputs.push(this.#emitChunk(event.eventName, parsed));
     }
     return outputs;
   }
@@ -456,7 +483,9 @@ export class ResponsesSseRelay {
     publicModel,
     maskResponseModel = true,
     sanitizeText = null,
-    loadedSecrets = []
+    loadedSecrets = [],
+    anonymizeConfig = null,
+    mapResponseId = null
   }) {
     this.compiledFilter = compiledFilter;
     this.loadedSecrets = Array.isArray(loadedSecrets) ? loadedSecrets : [];
@@ -464,10 +493,13 @@ export class ResponsesSseRelay {
     this.publicModel = publicModel;
     this.maskResponseModel = maskResponseModel;
     this.sanitizeText = sanitizeText;
+    this.anonymizeConfig = anonymizeConfig;
+    this.mapResponseId = mapResponseId;
     this.filters = new Map();
     this.lastDeltaMeta = new Map();
     this.matchedRules = new Set();
     this.nextSequenceNumber = null;
+    this.lastUsage = null;
     this.sawTerminal = false;
   }
 
@@ -478,13 +510,25 @@ export class ResponsesSseRelay {
   }
 
   #emit(eventName, payload) {
-    if (payload && typeof payload === "object") {
-      scrubObjectExactSecrets(payload, this.loadedSecrets);
+    let out = payload;
+    if (out && typeof out === "object") {
+      if (out.response?.usage && typeof out.response.usage === "object") {
+        this.lastUsage = out.response.usage;
+      } else if (out.usage && typeof out.usage === "object") {
+        this.lastUsage = out.usage;
+      }
+      out = anonymizeResponsesEvent(out, {
+        publicModel: this.publicModel,
+        maskResponseModel: this.maskResponseModel,
+        anonymizeConfig: this.anonymizeConfig,
+        mapResponseId: this.mapResponseId
+      });
+      scrubObjectExactSecrets(out, this.loadedSecrets);
       if (this.nextSequenceNumber !== null) {
-        payload.sequence_number = this.nextSequenceNumber++;
+        out.sequence_number = this.nextSequenceNumber++;
       }
     }
-    return serializeSseEvent(eventName, JSON.stringify(payload));
+    return serializeSseEvent(eventName, JSON.stringify(out));
   }
 
   #getFilter(key) {

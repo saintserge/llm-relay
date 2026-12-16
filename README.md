@@ -56,8 +56,8 @@ When you want a coding agent (Claude Code, Codex, Cursor, Antigravity, or custom
 - **Reasoning effort control:**
   - `defaultEffort: "auto"` picks `max` if listed in `supportedEfforts`, else `xhigh`, else the highest supported level.
   - Overridable per request via `reasoning_effort`, `reasoning.effort`, `x-relay-effort`, CLI `--effort`, or MCP `effort` (use `off` or `effortParam: "none"` for non-reasoning models).
-- **Model identity masking & streaming regex filter:**
-  - Optional system prompt injection (`systemPrompt`), response `model` aliasing, and stripping of vendor/aggregator fields (`system_fingerprint`, `provider`, `vendor`, `upstream_model`, `model_provider`, `x_groq`).
+- **Model identity masking, response anonymization & streaming regex filter:**
+  - Optional system prompt injection (`systemPrompt`), response `model` aliasing, and strict OpenAI-schema response anonymization (`anonymizeResponse.mode: "strict"`) that strips cloud/aggregator billing and vendor fingerprints (`cost`, `cost_details`, `is_byok`, `native_finish_reason`, `reasoning_details`, `provider`, `service_tier`, `system_fingerprint`, `error.metadata`), rewrites upstream response IDs to synthetic `chatcmpl-*` / `resp_*` (preserving `previous_response_id` chains via bidirectional mapping), and optionally hides `x-relay-*` response headers (`stripRelayHeaders`) and `cached_tokens` (`stripCachedTokens`) while keeping upstream prompt caching and local `audit.jsonl` metrics intact.
   - Built-in + custom regex filter rules (`action: "replace"` or `"block"`, capture groups `$1` / `$<name>`) with a sliding holdback window (`streamHoldbackChars`) for SSE streams that preserves lookbehind/word boundaries and UTF-16 surrogate pairs, and fails closed on blocking rules.
 - **Vision image support:** CLI and MCP server validate PNG/JPEG/GIF/WebP magic bytes, enforce size limits and `allowedRoots`, and encode images as `data:<mime>;base64,...`.
 - **Built-in MCP server (`bin/llm-relay-mcp.mjs`):** Exposes `relay_chat`, `relay_review`, and `relay_models` to any MCP-compatible coding agent.
