@@ -3,13 +3,20 @@ import test from "node:test";
 
 import { createTemplateConfig, normalizeConfig, resolveModelRoute } from "../src/config.mjs";
 import {
+  anonymizeChatChunk,
+  anonymizeChatPayload,
+  anonymizeResponsesEvent,
+  anonymizeResponsesPayload,
   applyPromptCacheKeyToPayload,
   injectChatSystemPrompt,
   injectResponsesSystemPrompt,
   maskModelMetadata,
   resolvePromptCacheKey,
+  sanitizePublicErrorMessage,
+  sanitizePublicErrorPayload,
   summarizeMediaStats
 } from "../src/prompt.mjs";
+import { ChatCompletionsSseRelay } from "../src/sse.mjs";
 
 const promptCfg = {
   enabled: true,
@@ -243,4 +250,115 @@ test("resolvePromptCacheKey derives stable opaque keys, honors overrides/modes, 
     () => normalizeConfig({ ...createTemplateConfig(), promptCache: { keyPrefix: "bad prefix!" } }),
     /Invalid promptCache\.keyPrefix/
   );
+});
+
+test("anonymizeResponse validates config strictly, fixes edge-case ID/model/error leaks, and supports stripReasoning", () => {
+  // 1. Strict config validation rejects arrays and non-boolean flags (like string "false")
+  assert.throws(
+    () => normalizeConfig({ ...createTemplateConfig(), anonymizeResponse: [] }),
+    /Invalid anonymizeResponse: must be a JSON object/
+  );
+  for (const field of ["rewriteIds", "stripRelayHeaders", "stripCachedTokens", "stripReasoning"]) {
+    assert.throws(
+      () => normalizeConfig({ ...createTemplateConfig(), anonymizeResponse: { [field]: "false" } }),
+      new RegExp(`Invalid anonymizeResponse\\.${field}: must be a boolean`)
+    );
+  }
+
+  // 2. Error sanitizer preserves ordinary English "together" while scrubbing vendor names and gen-* IDs
+  assert.equal(
+    sanitizePublicErrorMessage("Params A and B cannot be used together"),
+    "Params A and B cannot be used together"
+  );
+  assert.equal(
+    sanitizePublicErrorMessage("OpenRouter error on together.ai for gen-1765903000-ABCDEF12"),
+    "upstream error on upstream for upstream"
+  );
+  const cleanErr = sanitizePublicErrorPayload({
+    message: "OpenRouter timeout",
+    type: "openrouter_error",
+    code: "gen-1234567890",
+    metadata: { provider_name: "DeepSeek" }
+  });
+  assert.equal("metadata" in cleanErr, false);
+  assert.ok(!/openrouter|gen-1234/i.test(JSON.stringify(cleanErr)));
+
+  // 3. rewriteIds: true never leaks upstream ID even when syntheticId is null; falsy publicModel omits model
+  const chatOut = anonymizeChatPayload(
+    {
+      id: "gen-upstream-leak",
+      model: "secret-upstream-model",
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: "ok", reasoning: "270kb thought", reasoning_content: "more thought" },
+          finish_reason: "stop"
+        }
+      ]
+    },
+    {
+      publicModel: null,
+      maskResponseModel: true,
+      anonymizeConfig: { mode: "strict", rewriteIds: true, stripReasoning: true }
+    }
+  );
+  assert.match(chatOut.id, /^chatcmpl-[0-9a-f]{24}$/);
+  assert.equal("model" in chatOut, false);
+  assert.equal("reasoning" in chatOut.choices[0].message, false);
+  assert.equal("reasoning_content" in chatOut.choices[0].message, false);
+
+  const chunkOut = anonymizeChatChunk(
+    { id: "gen-chunk-leak", model: "secret-m", choices: [{ index: 0, delta: { content: "hi" } }] },
+    { publicModel: null, maskResponseModel: true, anonymizeConfig: { mode: "strict", rewriteIds: true } }
+  );
+  assert.match(chunkOut.id, /^chatcmpl-[0-9a-f]{24}$/);
+  assert.equal("model" in chunkOut, false);
+
+  // 4. Responses rewriteIds generates resp_* even if upstream omitted id, and strips reasoning items + event vendor fields
+  const respOut = anonymizeResponsesPayload(
+    {
+      model: "secret-m",
+      status: "completed",
+      output: [
+        { id: "rs_1", type: "reasoning", summary: [{ type: "summary_text", text: "hidden" }] },
+        {
+          id: "m_1",
+          type: "message",
+          content: [{ type: "output_text", text: "visible" }],
+          output: { nested: "ok", provider: "OpenRouter", cost: 0.5 }
+        }
+      ]
+    },
+    {
+      publicModel: null,
+      maskResponseModel: true,
+      anonymizeConfig: { mode: "strict", rewriteIds: true, stripReasoning: true }
+    }
+  );
+  assert.match(respOut.id, /^resp_[0-9a-f]{24}$/);
+  assert.equal("model" in respOut, false);
+  assert.equal(respOut.output.length, 1);
+  assert.equal("provider" in respOut.output[0].output, false);
+  assert.equal("cost" in respOut.output[0].output, false);
+
+  const evOut = anonymizeResponsesEvent(
+    {
+      type: "response.content_part.done",
+      cost: 0.01,
+      part: { type: "output_text", text: "hi", provider_meta: "leak" },
+      annotation: { type: "url_citation", url: "https://example.com", provider_id: "leak" }
+    },
+    { publicModel: "review", maskResponseModel: true, anonymizeConfig: { mode: "strict" } }
+  );
+  assert.equal("cost" in evOut, false);
+  assert.deepEqual(evOut.part, { type: "output_text", text: "hi" });
+  assert.deepEqual(evOut.annotation, { type: "url_citation", url: "https://example.com" });
+
+  // 5. ChatCompletionsSseRelay with mode: "off" + rewriteIds: true does NOT synthesize IDs
+  const offRelay = new ChatCompletionsSseRelay({
+    compiledFilter: { enabled: false, rules: [] },
+    publicModel: "review",
+    anonymizeConfig: { mode: "off", rewriteIds: true }
+  });
+  assert.equal(offRelay.syntheticId, null);
 });

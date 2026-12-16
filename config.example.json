@@ -54,7 +54,8 @@
     "mode": "strict",
     "rewriteIds": true,
     "stripRelayHeaders": false,
-    "stripCachedTokens": false
+    "stripCachedTokens": false,
+    "stripReasoning": false
   },
   "responseFilter": {
     "enabled": true,

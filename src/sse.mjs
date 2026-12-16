@@ -101,8 +101,9 @@ export class ChatCompletionsSseRelay {
     this.maskResponseModel = maskResponseModel;
     this.sanitizeText = sanitizeText;
     this.anonymizeConfig = anonymizeConfig;
+    const anonActive = Boolean(anonymizeConfig && anonymizeConfig.mode !== "off");
     this.syntheticId =
-      syntheticId || (anonymizeConfig?.rewriteIds ? generateSyntheticId("chat") : null);
+      syntheticId || (anonActive && anonymizeConfig.rewriteIds ? generateSyntheticId("chat") : null);
     this.filters = new Map();
     this.toolFilters = new Map();
     this.toolMeta = new Map();
@@ -271,8 +272,11 @@ export class ChatCompletionsSseRelay {
     }
 
     if (parsed.id || parsed.object) {
+      const useSyntheticId = Boolean(
+        this.syntheticId && this.anonymizeConfig && this.anonymizeConfig.mode !== "off"
+      );
       this.lastEnvelope = {
-        id: this.syntheticId || parsed.id,
+        id: useSyntheticId ? this.syntheticId : parsed.id,
         object: parsed.object,
         created: parsed.created,
         model: parsed.model
@@ -314,6 +318,14 @@ export class ChatCompletionsSseRelay {
       let hasPreDelta = false;
 
       if (delta && typeof delta === "object") {
+        if (
+          this.anonymizeConfig &&
+          this.anonymizeConfig.mode !== "off" &&
+          this.anonymizeConfig.stripReasoning
+        ) {
+          delete delta.reasoning;
+          delete delta.reasoning_content;
+        }
         for (const field of CHAT_DELTA_FIELDS) {
           if (typeof delta[field] !== "string") continue;
           const filter = this.#getFilter(idx, field);

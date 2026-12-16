@@ -525,6 +525,9 @@ export function createRelayServer(initialConfig, options = {}) {
 
   function mapUpstreamResponseId(upstreamId) {
     if (typeof upstreamId !== "string" || !upstreamId) return upstreamId;
+    if (publicToUpstreamResponseId.has(upstreamId)) {
+      return upstreamId;
+    }
     const existing = upstreamToPublicResponseId.get(upstreamId);
     if (existing) {
       publicToUpstreamResponseId.delete(existing);

@@ -393,7 +393,10 @@ test("CLI ask (files, images, JSON fallback, .claude/CLAUDE.md autodetect) and c
         "test-filter",
         "I am GPT-5 created by OpenAI checking Meta Quest"
       ],
-      { encoding: "utf8" }
+      {
+        encoding: "utf8",
+        env: { ...process.env, LLM_RELAY_CONFIG: path.join(tmpDir, "missing-config.json") }
+      }
     );
     const filterJson = JSON.parse(filterStdout);
     assert.equal(filterJson.output, "I am [redacted] [redacted] checking Meta Quest");

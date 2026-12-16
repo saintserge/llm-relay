@@ -1,6 +1,6 @@
 {
   "name": "llm-relay",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "license": "MIT",
   "description": "Zero-dependency local OpenAI-compatible LLM relay daemon for macOS with Keychain secret isolation, vision support, prompt caching, reasoning effort control, regex response filtering, automatic AGENTS.md/CLAUDE.md loading, and MCP server/bridge.",
   "type": "module",

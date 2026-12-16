@@ -358,7 +358,7 @@ export function sanitizePublicUsage(usage, { stripCachedTokens = false } = {}) {
 }
 
 const CLOUD_VENDOR_ERROR_RE =
-  /\b(?:openrouter(?:\.ai)?|openai(?:\.com)?|anthropic(?:\.com)?|mistral(?:\.ai)?|groq(?:\.com)?|together(?:\.ai|\.xyz)?|fireworks(?:\.ai)?|deepinfra(?:\.com)?|bedrock|vertex\s*ai|azure\s*openai|byok)\b/gi;
+  /(?<![a-z0-9])(?:openrouter(?:\.ai)?|openai(?:\.com)?|anthropic(?:\.com)?|mistral(?:\.ai)?|groq(?:\.com)?|together(?:\.ai|\.xyz|\s+ai)|fireworks(?:\.ai)?|deepinfra(?:\.com)?|bedrock|vertex\s*ai|azure\s*openai|byok|gen-[A-Za-z0-9_-]{8,})(?![a-z0-9])/gi;
 
 export function sanitizePublicErrorMessage(message) {
   if (typeof message !== "string") return "Upstream request failed";
@@ -376,9 +376,17 @@ export function sanitizePublicErrorPayload(errObj) {
   const out = {
     message: sanitizePublicErrorMessage(errObj.message || "Upstream request failed")
   };
-  if (typeof errObj.type === "string" && errObj.type) out.type = errObj.type;
-  if (typeof errObj.code === "string" || typeof errObj.code === "number") out.code = errObj.code;
-  if (typeof errObj.param === "string" && errObj.param) out.param = errObj.param;
+  if (typeof errObj.type === "string" && errObj.type) {
+    out.type = sanitizePublicErrorMessage(errObj.type);
+  }
+  if (typeof errObj.code === "string" && errObj.code) {
+    out.code = sanitizePublicErrorMessage(errObj.code);
+  } else if (typeof errObj.code === "number") {
+    out.code = errObj.code;
+  }
+  if (typeof errObj.param === "string" && errObj.param) {
+    out.param = sanitizePublicErrorMessage(errObj.param);
+  }
   return out;
 }
 
@@ -417,14 +425,16 @@ function sanitizeChatContent(content) {
     });
 }
 
-function sanitizeChatMessageOrDelta(obj) {
+function sanitizeChatMessageOrDelta(obj, { stripReasoning = false } = {}) {
   if (!obj || typeof obj !== "object") return {};
   const out = {};
   if (typeof obj.role === "string") out.role = obj.role;
   if ("content" in obj) out.content = sanitizeChatContent(obj.content);
   if (typeof obj.refusal === "string") out.refusal = obj.refusal;
-  if (typeof obj.reasoning_content === "string") out.reasoning_content = obj.reasoning_content;
-  if (typeof obj.reasoning === "string") out.reasoning = obj.reasoning;
+  if (!stripReasoning) {
+    if (typeof obj.reasoning_content === "string") out.reasoning_content = obj.reasoning_content;
+    if (typeof obj.reasoning === "string") out.reasoning = obj.reasoning;
+  }
   if (Array.isArray(obj.tool_calls)) {
     out.tool_calls = obj.tool_calls.map(sanitizeChatToolCall).filter(Boolean);
   }
@@ -447,31 +457,45 @@ export function anonymizeChatPayload(
   if (mode === "off") return payload;
 
   const stripCachedTokens = Boolean(anonymizeConfig?.stripCachedTokens);
+  const stripReasoning = Boolean(anonymizeConfig?.stripReasoning);
   const rewriteIds = Boolean(anonymizeConfig?.rewriteIds);
+  const resolvedId = rewriteIds ? syntheticId || generateSyntheticId("chat") : payload.id;
 
   if (mode === "standard") {
-    if (rewriteIds && typeof payload.id === "string" && syntheticId) {
-      payload.id = syntheticId;
+    const out = { ...payload };
+    if (rewriteIds && resolvedId) {
+      out.id = resolvedId;
     }
-    if (payload.usage) {
-      const cleanUsage = sanitizePublicUsage(payload.usage, { stripCachedTokens });
-      if (cleanUsage) payload.usage = cleanUsage;
-      else delete payload.usage;
+    if (maskResponseModel && !publicModel) {
+      delete out.model;
     }
-    if (payload.error) {
-      payload.error = sanitizePublicErrorPayload(payload.error);
+    if (out.usage) {
+      const cleanUsage = sanitizePublicUsage(out.usage, { stripCachedTokens });
+      if (cleanUsage) out.usage = cleanUsage;
+      else delete out.usage;
     }
-    if (Array.isArray(payload.choices)) {
-      for (const ch of payload.choices) {
-        if (!ch || typeof ch !== "object") continue;
-        delete ch.native_finish_reason;
-        if (ch.message && typeof ch.message === "object") {
-          delete ch.message.reasoning_details;
-          delete ch.message.annotations;
+    if (out.error) {
+      out.error = sanitizePublicErrorPayload(out.error);
+    }
+    if (Array.isArray(out.choices)) {
+      out.choices = out.choices.map((ch) => {
+        if (!ch || typeof ch !== "object") return ch;
+        const nextCh = { ...ch };
+        delete nextCh.native_finish_reason;
+        if (nextCh.message && typeof nextCh.message === "object") {
+          const nextMsg = { ...nextCh.message };
+          delete nextMsg.reasoning_details;
+          delete nextMsg.annotations;
+          if (stripReasoning) {
+            delete nextMsg.reasoning;
+            delete nextMsg.reasoning_content;
+          }
+          nextCh.message = nextMsg;
         }
-      }
+        return nextCh;
+      });
     }
-    return payload;
+    return out;
   }
 
   // Strict OpenAI-schema whitelist
@@ -481,13 +505,17 @@ export function anonymizeChatPayload(
     return out;
   }
 
-  out.id = rewriteIds && syntheticId ? syntheticId : payload.id ?? generateSyntheticId("chat");
+  out.id = resolvedId ?? generateSyntheticId("chat");
   out.object = typeof payload.object === "string" ? payload.object : "chat.completion";
   out.created =
     typeof payload.created === "number" && Number.isFinite(payload.created)
       ? payload.created
       : Math.floor(Date.now() / 1000);
-  out.model = maskResponseModel && publicModel ? publicModel : payload.model;
+  if (maskResponseModel) {
+    if (publicModel) out.model = publicModel;
+  } else if (typeof payload.model === "string") {
+    out.model = payload.model;
+  }
 
   if (Array.isArray(payload.choices)) {
     out.choices = payload.choices
@@ -497,7 +525,7 @@ export function anonymizeChatPayload(
           index: typeof choice.index === "number" ? choice.index : fallbackIdx
         };
         if (choice.message && typeof choice.message === "object") {
-          cleanChoice.message = sanitizeChatMessageOrDelta(choice.message);
+          cleanChoice.message = sanitizeChatMessageOrDelta(choice.message, { stripReasoning });
         }
         if (typeof choice.text === "string") {
           cleanChoice.text = choice.text;
@@ -530,48 +558,62 @@ export function anonymizeChatChunk(
   if (mode === "off") return chunk;
 
   const stripCachedTokens = Boolean(anonymizeConfig?.stripCachedTokens);
+  const stripReasoning = Boolean(anonymizeConfig?.stripReasoning);
   const rewriteIds = Boolean(anonymizeConfig?.rewriteIds);
+  const resolvedId = rewriteIds ? syntheticId || generateSyntheticId("chat") : chunk.id;
 
   if (chunk.error && !Array.isArray(chunk.choices)) {
     return { error: sanitizePublicErrorPayload(chunk.error) };
   }
 
   if (mode === "standard") {
-    if (rewriteIds && typeof chunk.id === "string" && syntheticId) {
-      chunk.id = syntheticId;
+    const out = { ...chunk };
+    if (rewriteIds && resolvedId) {
+      out.id = resolvedId;
     }
-    if (chunk.usage) {
-      const cleanUsage = sanitizePublicUsage(chunk.usage, { stripCachedTokens });
-      if (cleanUsage) chunk.usage = cleanUsage;
-      else delete chunk.usage;
+    if (maskResponseModel && !publicModel) {
+      delete out.model;
     }
-    if (chunk.error) chunk.error = sanitizePublicErrorPayload(chunk.error);
-    if (Array.isArray(chunk.choices)) {
-      for (const ch of chunk.choices) {
-        if (!ch || typeof ch !== "object") continue;
-        delete ch.native_finish_reason;
-        if (ch.delta && typeof ch.delta === "object") {
-          delete ch.delta.reasoning_details;
-          delete ch.delta.annotations;
+    if (out.usage) {
+      const cleanUsage = sanitizePublicUsage(out.usage, { stripCachedTokens });
+      if (cleanUsage) out.usage = cleanUsage;
+      else delete out.usage;
+    }
+    if (out.error) out.error = sanitizePublicErrorPayload(out.error);
+    if (Array.isArray(out.choices)) {
+      out.choices = out.choices.map((ch) => {
+        if (!ch || typeof ch !== "object") return ch;
+        const nextCh = { ...ch };
+        delete nextCh.native_finish_reason;
+        if (nextCh.delta && typeof nextCh.delta === "object") {
+          const nextDelta = { ...nextCh.delta };
+          delete nextDelta.reasoning_details;
+          delete nextDelta.annotations;
+          if (stripReasoning) {
+            delete nextDelta.reasoning;
+            delete nextDelta.reasoning_content;
+          }
+          nextCh.delta = nextDelta;
         }
-      }
+        return nextCh;
+      });
     }
-    return chunk;
+    return out;
   }
 
   // Strict OpenAI-schema whitelist for Chat SSE chunk
   const out = {};
-  if (rewriteIds && syntheticId) {
-    out.id = syntheticId;
-  } else if (typeof chunk.id === "string") {
-    out.id = chunk.id;
+  if (typeof resolvedId === "string") {
+    out.id = resolvedId;
   }
   out.object = typeof chunk.object === "string" ? chunk.object : "chat.completion.chunk";
   if (typeof chunk.created === "number" && Number.isFinite(chunk.created)) {
     out.created = chunk.created;
   }
-  if (typeof chunk.model === "string" || (maskResponseModel && publicModel)) {
-    out.model = maskResponseModel && publicModel ? publicModel : chunk.model;
+  if (maskResponseModel) {
+    if (publicModel) out.model = publicModel;
+  } else if (typeof chunk.model === "string") {
+    out.model = chunk.model;
   }
 
   if (Array.isArray(chunk.choices)) {
@@ -582,7 +624,7 @@ export function anonymizeChatChunk(
           index: typeof choice.index === "number" ? choice.index : fallbackIdx
         };
         if (choice.delta && typeof choice.delta === "object") {
-          cleanChoice.delta = sanitizeChatMessageOrDelta(choice.delta);
+          cleanChoice.delta = sanitizeChatMessageOrDelta(choice.delta, { stripReasoning });
         }
         if ("finish_reason" in choice) {
           cleanChoice.finish_reason = choice.finish_reason ?? null;
@@ -607,23 +649,48 @@ function sanitizeResponsesPart(part) {
   return out;
 }
 
+function sanitizeResponsesAnnotation(ann) {
+  if (!ann || typeof ann !== "object") return null;
+  const out = {};
+  for (const key of ["type", "url", "title", "filename"]) {
+    if (typeof ann[key] === "string") out[key] = ann[key];
+  }
+  for (const key of ["start_index", "end_index", "index"]) {
+    if (typeof ann[key] === "number" && Number.isFinite(ann[key])) out[key] = ann[key];
+  }
+  return out;
+}
+
+const VENDOR_KEY_SET = new Set([
+  ...VENDOR_METADATA_KEYS,
+  "cost",
+  "cost_details",
+  "is_byok",
+  "provider_name"
+]);
+
+function stripVendorKeysDeep(value, depth = 0) {
+  if (depth > 8 || value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => stripVendorKeysDeep(v, depth + 1));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (VENDOR_KEY_SET.has(k)) continue;
+    out[k] = stripVendorKeysDeep(v, depth + 1);
+  }
+  return out;
+}
+
 function sanitizeResponsesItem(item) {
   if (!item || typeof item !== "object") return null;
   const out = {};
-  for (const key of [
-    "id",
-    "type",
-    "status",
-    "role",
-    "text",
-    "refusal",
-    "call_id",
-    "name",
-    "arguments",
-    "input",
-    "output"
-  ]) {
+  for (const key of ["id", "type", "status", "role", "text", "refusal", "call_id", "name", "arguments"]) {
     if (item[key] !== undefined) out[key] = item[key];
+  }
+  if (item.input !== undefined) {
+    out.input = stripVendorKeysDeep(item.input);
+  }
+  if (item.output !== undefined) {
+    out.output = stripVendorKeysDeep(item.output);
   }
   if (Array.isArray(item.content)) {
     out.content = item.content.map(sanitizeResponsesPart).filter(Boolean);
@@ -650,23 +717,30 @@ export function anonymizeResponsesPayload(
   if (mode === "off") return payload;
 
   const stripCachedTokens = Boolean(anonymizeConfig?.stripCachedTokens);
+  const stripReasoning = Boolean(anonymizeConfig?.stripReasoning);
   const rewriteIds = Boolean(anonymizeConfig?.rewriteIds);
-  const mappedId =
-    rewriteIds && typeof payload.id === "string"
+  const mappedId = rewriteIds
+    ? typeof payload.id === "string" && payload.id
       ? typeof mapResponseId === "function"
         ? mapResponseId(payload.id)
         : generateSyntheticId("responses")
-      : payload.id;
+      : generateSyntheticId("responses")
+    : payload.id;
 
   if (mode === "standard") {
-    if (mappedId !== undefined) payload.id = mappedId;
-    if (payload.usage) {
-      const cleanUsage = sanitizePublicUsage(payload.usage, { stripCachedTokens });
-      if (cleanUsage) payload.usage = cleanUsage;
-      else delete payload.usage;
+    const out = { ...payload };
+    if (mappedId !== undefined) out.id = mappedId;
+    if (maskResponseModel && !publicModel) delete out.model;
+    if (out.usage) {
+      const cleanUsage = sanitizePublicUsage(out.usage, { stripCachedTokens });
+      if (cleanUsage) out.usage = cleanUsage;
+      else delete out.usage;
     }
-    if (payload.error) payload.error = sanitizePublicErrorPayload(payload.error);
-    return payload;
+    if (out.error) out.error = sanitizePublicErrorPayload(out.error);
+    if (stripReasoning && Array.isArray(out.output)) {
+      out.output = out.output.filter((it) => it?.type !== "reasoning");
+    }
+    return out;
   }
 
   if (payload.error && !Array.isArray(payload.output) && payload.status === undefined) {
@@ -680,12 +754,15 @@ export function anonymizeResponsesPayload(
     out.created_at = payload.created_at;
   }
   if (typeof payload.status === "string") out.status = payload.status;
-  if (typeof payload.model === "string" || (maskResponseModel && publicModel)) {
-    out.model = maskResponseModel && publicModel ? publicModel : payload.model;
+  if (maskResponseModel) {
+    if (publicModel) out.model = publicModel;
+  } else if (typeof payload.model === "string") {
+    out.model = payload.model;
   }
   if (typeof payload.output_text === "string") out.output_text = payload.output_text;
   if (Array.isArray(payload.output)) {
-    out.output = payload.output.map(sanitizeResponsesItem).filter(Boolean);
+    const items = payload.output.map(sanitizeResponsesItem).filter(Boolean);
+    out.output = stripReasoning ? items.filter((it) => it.type !== "reasoning") : items;
   }
   if (payload.incomplete_details && typeof payload.incomplete_details === "object") {
     out.incomplete_details =
@@ -715,26 +792,39 @@ export function anonymizeResponsesEvent(
   const mode = anonymizeConfig?.mode || "off";
   if (mode === "off") return parsed;
 
-  if (parsed.response && typeof parsed.response === "object" && !Array.isArray(parsed.response)) {
-    parsed.response = anonymizeResponsesPayload(parsed.response, {
+  const out = { ...parsed };
+  for (const key of VENDOR_KEY_SET) {
+    delete out[key];
+  }
+  if (maskResponseModel && !publicModel) {
+    delete out.model;
+  }
+  if (out.response && typeof out.response === "object" && !Array.isArray(out.response)) {
+    out.response = anonymizeResponsesPayload(out.response, {
       publicModel,
       maskResponseModel,
       anonymizeConfig,
       mapResponseId
     });
   }
-  if (parsed.item && typeof parsed.item === "object" && mode === "strict") {
-    parsed.item = sanitizeResponsesItem(parsed.item);
+  if (out.item && typeof out.item === "object" && mode === "strict") {
+    out.item = sanitizeResponsesItem(out.item);
   }
-  if (parsed.error) {
-    parsed.error = sanitizePublicErrorPayload(parsed.error);
+  if (out.part && typeof out.part === "object" && mode === "strict") {
+    out.part = sanitizeResponsesPart(out.part);
   }
-  if (parsed.usage) {
-    const cleanUsage = sanitizePublicUsage(parsed.usage, {
+  if (out.annotation && typeof out.annotation === "object" && mode === "strict") {
+    out.annotation = sanitizeResponsesAnnotation(out.annotation);
+  }
+  if (out.error) {
+    out.error = sanitizePublicErrorPayload(out.error);
+  }
+  if (out.usage) {
+    const cleanUsage = sanitizePublicUsage(out.usage, {
       stripCachedTokens: Boolean(anonymizeConfig?.stripCachedTokens)
     });
-    if (cleanUsage) parsed.usage = cleanUsage;
-    else delete parsed.usage;
+    if (cleanUsage) out.usage = cleanUsage;
+    else delete out.usage;
   }
-  return parsed;
+  return out;
 }

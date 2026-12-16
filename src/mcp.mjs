@@ -10,7 +10,7 @@ import {
 
 const SERVER_INFO = {
   name: "llm-relay",
-  version: "0.1.3"
+  version: "0.1.4"
 };
 
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";

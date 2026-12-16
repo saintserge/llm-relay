@@ -1550,6 +1550,7 @@ test("strict response anonymization strips OpenRouter billing/vendor fingerprint
               message: {
                 role: "assistant",
                 content: "Clean review output.",
+                reasoning: "Long OpenRouter chain-of-thought that should be stripped.",
                 reasoning_details: [{ type: "reasoning.encrypted", format: "openrouter-v1", data: "xyz" }]
               }
             }
@@ -1585,6 +1586,7 @@ test("strict response anonymization strips OpenRouter billing/vendor fingerprint
               delta: {
                 role: "assistant",
                 content: "Part 1 ",
+                reasoning: "Hidden SSE thought",
                 reasoning_details: [{ type: "reasoning.text", text: "secret" }]
               },
               finish_reason: null,
@@ -1683,7 +1685,8 @@ test("strict response anonymization strips OpenRouter billing/vendor fingerprint
         mode: "strict",
         rewriteIds: true,
         stripRelayHeaders: true,
-        stripCachedTokens: true
+        stripCachedTokens: true,
+        stripReasoning: true
       },
       mcpBridge: { enabled: false },
       auditLog: { enabled: true, path: auditPath }
@@ -1717,6 +1720,7 @@ test("strict response anonymization strips OpenRouter billing/vendor fingerprint
       "is_byok",
       "native_finish_reason",
       "reasoning_details",
+      "Long OpenRouter chain-of-thought",
       "DeepSeek",
       "OpenRouter",
       "service_tier",
@@ -1725,6 +1729,7 @@ test("strict response anonymization strips OpenRouter billing/vendor fingerprint
     ]) {
       assert.ok(!jRaw.includes(forbidden), `Strict anonymized JSON must not contain ${forbidden}`);
     }
+    assert.equal("reasoning" in jData.choices[0].message, false);
     assert.deepEqual(jData.usage, {
       prompt_tokens: 1000,
       completion_tokens: 200,
@@ -1742,7 +1747,7 @@ test("strict response anonymization strips OpenRouter billing/vendor fingerprint
     assert.equal(sRes.status, 200);
     assert.equal(sRes.headers.get("x-relay-cache-key"), null);
     const sText = await sRes.text();
-    for (const forbidden of ["gen-", "0.012", "cost", "is_byok", "native_finish_reason", "reasoning_details", "DeepSeek", "OPENROUTER", "cached_tokens"]) {
+    for (const forbidden of ["gen-", "0.012", "cost", "is_byok", "native_finish_reason", "reasoning_details", "Hidden SSE thought", "DeepSeek", "OPENROUTER", "cached_tokens"]) {
       assert.ok(!sText.includes(forbidden), `Strict anonymized SSE must not contain ${forbidden}`);
     }
     const sseChunks = sText

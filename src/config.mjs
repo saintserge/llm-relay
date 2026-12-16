@@ -276,7 +276,8 @@ export function createTemplateConfig() {
       mode: "strict",
       rewriteIds: true,
       stripRelayHeaders: false,
-      stripCachedTokens: false
+      stripCachedTokens: false,
+      stripReasoning: false
     },
     responseFilter: {
       enabled: true,
@@ -644,10 +645,15 @@ export function normalizeConfig(raw = {}) {
     );
   }
 
-  const rawAnon =
-    raw.anonymizeResponse && typeof raw.anonymizeResponse === "object"
-      ? raw.anonymizeResponse
-      : {};
+  if (
+    raw.anonymizeResponse !== undefined &&
+    (raw.anonymizeResponse === null ||
+      typeof raw.anonymizeResponse !== "object" ||
+      Array.isArray(raw.anonymizeResponse))
+  ) {
+    throw new Error("Invalid anonymizeResponse: must be a JSON object");
+  }
+  const rawAnon = raw.anonymizeResponse || {};
   const anonMode =
     rawAnon.mode === undefined
       ? template.anonymizeResponse.mode
@@ -657,14 +663,19 @@ export function normalizeConfig(raw = {}) {
       `Invalid anonymizeResponse.mode "${rawAnon.mode}" (expected strict, standard, or off)`
     );
   }
+  const readStrictBool = (field, defaultValue) => {
+    if (rawAnon[field] === undefined) return defaultValue;
+    if (typeof rawAnon[field] !== "boolean") {
+      throw new Error(`Invalid anonymizeResponse.${field}: must be a boolean`);
+    }
+    return rawAnon[field];
+  };
   const anonymizeResponse = {
     mode: anonMode,
-    rewriteIds:
-      typeof rawAnon.rewriteIds === "boolean"
-        ? rawAnon.rewriteIds
-        : anonMode === "strict",
-    stripRelayHeaders: Boolean(rawAnon.stripRelayHeaders),
-    stripCachedTokens: Boolean(rawAnon.stripCachedTokens)
+    rewriteIds: readStrictBool("rewriteIds", anonMode === "strict"),
+    stripRelayHeaders: readStrictBool("stripRelayHeaders", false),
+    stripCachedTokens: readStrictBool("stripCachedTokens", false),
+    stripReasoning: readStrictBool("stripReasoning", false)
   };
 
   return {
