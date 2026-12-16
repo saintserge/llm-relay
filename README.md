@@ -200,6 +200,13 @@ npm test
 - `audit.jsonl` records request metadata and whitelisted numeric usage counters only — never request/response text or credentials.
 - If a compromised or prompt-injected upstream model attempts to exfiltrate a loaded credential through a bridged MCP tool call, the relay blocks dispatch before invoking the MCP server.
 
+## Roadmap
+
+- **Rate limiting:** Per-upstream and per-route RPM/TPM quotas, concurrency caps, and graceful queuing/backoff.
+- **Multi-endpoint routing & model orchestrator:** Easy CLI/Makefile management for multiple endpoints and models, plus a smart orchestrator that automatically chooses the right model per request based on task type, complexity, latency, and fallback rules.
+- **Local stats UI:** Lightweight built-in web dashboard to inspect request history, token usage, prompt-cache hit rates, latency, and MCP tool activity.
+- **Pricing & cost tracking:** Configurable per-model input/output/cached token pricing, per-session and per-workspace spend summaries, and optional budget limits.
+
 ## License
 
 [MIT](./LICENSE)

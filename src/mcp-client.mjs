@@ -11,7 +11,7 @@ export const DEFAULT_MCP_CONFIG_PATHS = [
 
 const CLIENT_INFO = {
   name: "llm-relay-client",
-  version: "1.0.0"
+  version: "0.1.3"
 };
 
 const PROTOCOL_VERSION = "2025-03-26";
